@@ -1,8 +1,8 @@
 [package]
 name = "rdb-verify"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Offline Redis snapshot comparison and expiration preflight, including hash field deadlines"
+description = "Verify Redis snapshots, live migrations and append-only logs with explicit consistency checks"
 license = "MIT"
 repository = "https://github.com/scnu2024/rdb-verify"
 categories = ["command-line-utilities", "database"]
@@ -13,9 +13,17 @@ anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 crc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+ciborium = "0.2"
+half = "2"
 tempfile = "3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

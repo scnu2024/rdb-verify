@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crc::{CRC_64_REDIS, Crc};
 use std::io::{self, Read};
 
-const CRC: Crc<u64> = Crc::<u64>::new(&CRC_64_REDIS);
+pub(super) const CRC: Crc<u64> = Crc::<u64>::new(&CRC_64_REDIS);
 
 pub(super) struct Reader<R> {
     inner: R,
@@ -13,6 +13,9 @@ pub(super) struct Reader<R> {
 
 impl<R: Read> Read for Reader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if crate::interrupted() {
+            return Err(io::Error::other("interrupted"));
+        }
         let n = self.inner.read(buf)?;
         self.offset += n as u64;
         self.digest.update(&buf[..n]);
@@ -34,6 +37,9 @@ impl<R: Read> Reader<R> {
         let mut b = [0; N];
         self.read_exact(&mut b)?;
         Ok(b)
+    }
+    pub fn limit(&self) -> usize {
+        self.max
     }
     pub fn byte(&mut self) -> Result<u8> {
         Ok(self.fixed::<1>()?[0])
@@ -99,7 +105,7 @@ impl<R: Read> Reader<R> {
         }
     }
     /// EOF is covered by the Redis checksum, the eight trailer bytes are not.
-    pub fn finish(mut self) -> Result<bool> {
+    pub fn finish(mut self, standalone: bool) -> Result<bool> {
         let mut trailer = [0; 8];
         self.inner
             .read_exact(&mut trailer)
@@ -110,7 +116,7 @@ impl<R: Read> Reader<R> {
             "CRC64 mismatch"
         );
         ensure!(
-            self.inner.read(&mut [0])? == 0,
+            !standalone || self.inner.read(&mut [0])? == 0,
             "trailing data after RDB checksum"
         );
         Ok(expected != 0)

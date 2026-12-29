@@ -1,14 +1,14 @@
 # rdb-verify
 
-[简体中文](README.zh-CN.md) · [Comparison rules](docs/format.md) · [Validation and benchmark](docs/validation.md) · [CI builds](https://github.com/scnu2024/rdb-verify/actions/workflows/ci.yml)
+[简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Comparison rules](docs/format.md) · [Validation and benchmark](docs/validation.md) · [CI builds](https://github.com/scnu2024/rdb-verify/actions/workflows/ci.yml)
 
-**Would the same fields still expire after a Redis migration?** Compare two RDB snapshots offline, including absolute expiration times on keys, hash fields and set members. A single Rust executable reads local files without contacting Redis.
+**Would the same fields still expire after a Redis migration?** Compare two RDB snapshots offline, including absolute expiration times on keys, hash fields and set members. The same Rust binary checks append-only log histories and compares two live Redis keyspaces. Only the live command opens network connections.
 
 Consider a hash where `map.a` and `map.z` expire independently. After moving the values to a server without field expiration support, both fields may become permanent. Comparing exported values alone misses the change. A [reported downgrade limitation](https://github.com/redis/redis/issues/14064#issuecomment-2961134527) motivated this check.
 
 ## Try it on two real snapshots
 
-Install from a checkout using stable Rust. The examples use synthetic data saved by Redis, so you can run them without a database.
+Install from a checkout using stable Rust and a C toolchain for the TLS provider. [AWS-LC build requirements](https://aws.github.io/aws-lc-rs/requirements/index.html) vary by platform. The examples use synthetic data saved by Redis, so you can run them without a database.
 
 ```sh
 git clone https://github.com/scnu2024/rdb-verify.git
@@ -45,27 +45,46 @@ rdb-verify diff tests/fixtures/field-ttl.rdb tests/fixtures/field-ttl-expanded.r
 
 By default, every missing item counts as a change. An explicit `--as-of-ms` cutoff can reclassify a missing source record as elapsed. This says that its deadline passed. It cannot establish why the record disappeared. Choose a time that represents the destination snapshot. Both present records are still compared, and a missing deadline always counts as a change.
 
+## Live checks and append-only logs
+
+```sh
+# Compare distinct Redis 7+ instances. Start gently on a staging replica.
+rdb-verify live unix:///run/redis/a.sock unix:///run/redis/b.sock \
+  --pipeline 1 --scan-count 64 --pause-ms 10 --json
+
+# Validate a real, generated multipart AOF without replaying it
+rdb-verify aof tests/fixtures/log/appendonly.aof.manifest --json
+
+# Compare two ordered histories and their RDB bases
+rdb-verify aof old/appendonly.aof.manifest --compare new/appendonly.aof.manifest
+```
+
+For remote instances, use `rediss://host:port` with certificate verification. Passwords are supplied via named environment variables. `--require-replica` checks roles, replication lineage and matching offsets. Reads are grouped per key. A change to either server's stability indicators discards the entire attempt. A continuously changing dataset may never yield a verdict. See the [operator guide](docs/operations.md) for ACLs, TLS, load control and the exact scope of the observations.
+
+`aof` inspects framing, transactions and restore checksums. It never executes the commands. Matching logs and matching final keyspaces are separate checks.
+
 ## Interpreting results
 
 | Exit | Status | Meaning |
 | ---: | :--- | :--- |
-| `0` | `ok` or `match` | Completed within the selected comparison policy |
-| `1` | `risk` or `different` | Unsupported target expiration feature or detected differences |
+| `0` | `ok`, `match`, `format_valid` or `same_history` | Completed within the selected comparison policy |
+| `1` | `risk`, `different` or `different_history` | Unsupported target expiration feature or detected differences |
 | `2` | `error` | Invalid arguments, malformed data, bad checksum, resource limit or I/O failure |
-| `3` | `incomplete` | Some data could not be verified, including a disabled checksum without explicit opt-in |
+| `3` | `incomplete` | Unstable capture, unsupported data, or a disabled checksum without explicit opt-in |
+| `130` | `interrupted` | Cooperative cancellation |
 
 **Always check the exit code.** Incomplete verification takes precedence over a known difference. CRC64 is checked through the EOF opcode. A zero trailer requires `--allow-unchecked` to accept it. A checksum mismatch always fails.
 
 - Names default to stable, truncated BLAKE3 identifiers. They are linkable across runs. `--show-keys` reveals keys and component names, including set members. String payloads, hash values and function source are kept out of reports.
-- `--limit` controls the preview only. Use `--limit 0` for counts. `--events` writes all findings to a new file as JSON Lines, including informational findings. Existing files are protected.
+- `--limit` controls the preview only. Use `--limit 0` for counts. For scan, diff and live, `--events` writes all findings to a new file as JSON Lines, including informational findings. Existing files are protected.
 - Comparison uses exact bytes for ordinary values and normalizes Redis storage encodings. Lists use positions, sets use membership, sorted sets use member scores, and Streams include live entries and persisted consumer state.
-- `--memory-mib` sets the sort chunk budget. The default is 32 MiB. `--temp-dir` selects scratch space. **Temporary runs contain raw data.** Use a trusted local volume with space for merge passes. A very large individual record, packed object or merge buffer can exceed the chunk budget. `--max-blob-mib` defaults to 512.
+- `--memory-mib` sets the sort chunk budget. The default is 32 MiB. `--temp-dir` selects scratch space. **Temporary runs contain raw data.** Use a trusted local volume with space for merge passes. A very large individual record, packed object or merge buffer can exceed the chunk budget. `--max-blob-mib` defaults to 512. `--max-scratch-mib` caps cumulative writes to temporary runs per attempt.
 
 ## Scope and measurements
 
-The decoder accepts standalone Redis RDB headers v5 through v17. The [support table](docs/format.md) lists specific encodings and limits. Module values, module metadata, native Roaring bitmaps and unknown formats cannot receive a clean verdict. AOF files and live servers are out of scope. This compares saved states and cannot prove consistency while writes continue.
+The decoder accepts standalone Redis RDB headers v5 through v17. The [support table](docs/format.md) lists specific encodings and limits. Native Roaring64 bitmaps are normalized by set bits and logical length. RedisJSON v3 and v4 have a bounded content decoder. Other module values, AUX data and key metadata stay incomplete by default. `--modules serialized` explicitly compares their typed storage records. Module code is never loaded. Unknown formats stop verification.
 
-In a [local benchmark](docs/validation.md), each snapshot held 250,000 strings plus one 250,000-field hash. With an 8 MiB chunk target, median peak RSS was **14.27 MiB** and median elapsed time was **0.627 s**. All seven planted differences were found. The benchmark records scratch writes, input sizes and every sample.
+In a [local benchmark](docs/validation.md), each snapshot held 250,000 strings plus one 250,000-field hash. With an 8 MiB chunk target, median peak RSS was **19.12 MiB** and median elapsed time was **0.739 s**. All seven planted differences were found. The benchmark records scratch writes, input sizes and every sample.
 
 ## Development
 
@@ -76,7 +95,7 @@ cargo test --locked --all-targets
 cargo build --release --locked
 ```
 
-[Validation instructions](docs/validation.md) include live Redis generators and a reproducible benchmark. The crate also exposes `verify`, `Operation` and `Options` for local Rust callers.
+[Validation instructions](docs/validation.md) include live Redis generators and a reproducible benchmark. The crate also exposes `verify`, `aof::audit` and `live::verify` for Rust callers.
 
 ## Origins
 

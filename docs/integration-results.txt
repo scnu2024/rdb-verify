@@ -1,0 +1,29 @@
+Extensions passed {'bitmap_length_changed': 1, 'bitmap_block_changed': 3, 'module_payload_changed': 1, 'module_aux_changed': 2, 'key_metadata_changed': 1}
+  live 8.12.2 match
+  read-only ACL, wrong credential and denied command passed
+  drift incomplete
+  retry different
+  AOF hybrid {'files': 2, 'bytes': 325, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 292, 'commands': 9, 'transactions': 1, 'timestamps': 1, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+  live 7.4.12 match
+  AOF hybrid {'files': 2, 'bytes': 325, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 292, 'commands': 9, 'transactions': 1, 'timestamps': 1, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+  live 8.6.10 match
+  AOF hybrid {'files': 2, 'bytes': 325, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 292, 'commands': 9, 'transactions': 1, 'timestamps': 1, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+  live 7.2.17 match
+  AOF hybrid {'files': 2, 'bytes': 325, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 292, 'commands': 9, 'transactions': 1, 'timestamps': 1, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+  live 8.8.6 match
+  AOF hybrid {'files': 2, 'bytes': 344, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 308, 'commands': 9, 'transactions': 1, 'timestamps': 2, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+  live 8.10.5 match
+  AOF hybrid {'files': 2, 'bytes': 345, 'commands': 7, 'transactions': 1, 'timestamps': 0, 'restores': 1, 'has_rdb': True, 'databases': [0, 1]}
+  AOF resp {'files': 2, 'bytes': 292, 'commands': 9, 'transactions': 1, 'timestamps': 1, 'restores': 1, 'has_rdb': False, 'databases': [0, 1]}
+Live and AOF checks passed
+Matched at an aligned replication offset 109
+Matched at an aligned replication offset 195
+Verified mTLS, untrusted CA, client certificate requirement, hostname mismatch and role reversal
+interrupt interrupted no leftover runs or events
+terminate interrupted no leftover runs or events
+change incomplete no leftover runs or events

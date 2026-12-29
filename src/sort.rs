@@ -23,8 +23,12 @@ pub enum Kind {
     Hash,
     Stream,
     Array,
-    Opaque,
+    Module,
     Library,
+    ModuleAux,
+    KeyMeta,
+    Bitmap,
+    Gcra,
 }
 
 impl Kind {
@@ -37,7 +41,11 @@ impl Kind {
             Self::Hash => "hash",
             Self::Stream => "stream",
             Self::Array => "array",
-            Self::Opaque => "opaque",
+            Self::Module => "module",
+            Self::ModuleAux => "module_aux",
+            Self::KeyMeta => "key_metadata",
+            Self::Bitmap => "bitmap",
+            Self::Gcra => "gcra",
             Self::Library => "function_library",
         }
     }
@@ -45,7 +53,8 @@ impl Kind {
     fn decode(tag: u8) -> Result<Self> {
         use Kind::*;
         [
-            String, List, Set, Zset, Hash, Stream, Array, Opaque, Library,
+            String, List, Set, Zset, Hash, Stream, Array, Module, Library, ModuleAux, KeyMeta,
+            Bitmap, Gcra,
         ]
         .get(tag as usize)
         .copied()
@@ -57,6 +66,7 @@ impl Kind {
 pub struct Id {
     pub db: u64,
     pub key: Vec<u8>,
+    pub meta: bool,
     pub part: Option<Vec<u8>>,
 }
 
@@ -92,17 +102,18 @@ impl Row {
         Ok(())
     }
 
-    fn read(r: &mut impl Read) -> Result<Option<Self>> {
+    fn read(r: &mut impl Read, max: usize) -> Result<Option<Self>> {
         fn number(r: &mut impl Read) -> Result<u64> {
             let mut b = [0; 8];
             r.read_exact(&mut b)?;
             Ok(u64::from_le_bytes(b))
         }
-        fn blob(r: &mut impl Read) -> Result<Option<Vec<u8>>> {
+        fn blob(r: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>> {
             let n = number(r)?;
             if n == u64::MAX {
                 return Ok(None);
             }
+            ensure!(n <= max as u64, "oversized sort record");
             let mut buf = Vec::new();
             r.take(n).read_to_end(&mut buf)?;
             ensure!(buf.len() as u64 == n, "short sort record");
@@ -116,11 +127,16 @@ impl Row {
         r.read_exact(&mut h[1..])?;
         let db = number(r)?;
         let expiry = number(r)?;
-        let key = blob(r)?.context("missing run key")?;
-        let part = blob(r)?;
-        let value = blob(r)?.context("missing run value")?;
+        let key = blob(r, max)?.context("missing run key")?;
+        let part = blob(r, max)?;
+        let value = blob(r, max)?.context("missing run value")?;
         Ok(Some(Self {
-            id: Id { db, key, part },
+            id: Id {
+                db,
+                key,
+                part,
+                meta: h[0] == Kind::KeyMeta as u8,
+            },
             side: h[1],
             kind: Kind::decode(h[0])?,
             expiry: (expiry != u64::MAX).then_some(expiry),
@@ -130,25 +146,65 @@ impl Row {
     }
 }
 
+// The expected digest stays in memory. Reject short, altered or extended
+// runs before the report and staged events can be published.
+struct Run {
+    path: TempPath,
+    expected: blake3::Hash,
+    largest: usize,
+}
+struct Checked<T> {
+    file: T,
+    hash: blake3::Hasher,
+    remaining: u64,
+}
+impl<T: Read> Read for Checked<T> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(data)?;
+        self.hash.update(&data[..n]);
+        Ok(n)
+    }
+}
+impl<T: Write> Write for Checked<T> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(
+                "sort write budget exceeded (--max-scratch-mib)",
+            ));
+        }
+        let n = self.file.write(data)?;
+        self.hash.update(&data[..n]);
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 struct Merge {
-    inputs: Vec<BufReader<File>>,
-    _paths: Vec<TempPath>,
+    inputs: Vec<BufReader<Checked<File>>>,
+    paths: Vec<Run>,
     heap: BinaryHeap<Reverse<(Row, usize)>>,
 }
 
 impl Merge {
-    fn open(paths: Vec<TempPath>) -> Result<Self> {
+    fn open(paths: Vec<Run>) -> Result<Self> {
         let mut inputs = Vec::with_capacity(paths.len());
         let mut heap = BinaryHeap::new();
         for (i, path) in paths.iter().enumerate() {
-            let mut reader = BufReader::new(File::open(path)?);
-            let row = Row::read(&mut reader)?.context("empty sort run")?;
+            let mut reader = BufReader::new(Checked {
+                file: File::open(&path.path)?,
+                hash: blake3::Hasher::new(),
+                remaining: 0,
+            });
+            let row = Row::read(&mut reader, path.largest)?.context("empty sort run")?;
             heap.push(Reverse((row, i)));
             inputs.push(reader);
         }
         Ok(Self {
             inputs,
-            _paths: paths,
+            paths,
             heap,
         })
     }
@@ -158,9 +214,13 @@ impl Iterator for Merge {
     type Item = Result<Row>;
     fn next(&mut self) -> Option<Self::Item> {
         let Reverse((item, i)) = self.heap.pop()?;
-        match Row::read(&mut self.inputs[i]) {
+        match Row::read(&mut self.inputs[i], self.paths[i].largest) {
             Ok(Some(row)) => self.heap.push(Reverse((row, i))),
-            Ok(None) => {}
+            Ok(None) => match self.inputs[i].read(&mut [0]) {
+                Ok(0) if self.inputs[i].get_ref().hash.finalize() == self.paths[i].expected => {}
+                Err(e) => return Some(Err(e.into())),
+                _ => return Some(Err(anyhow::anyhow!("sort run integrity failure"))),
+            },
             Err(e) => return Some(Err(e)),
         }
         Some(Ok(item))
@@ -178,26 +238,29 @@ pub struct Sorter {
     chunk: Vec<Row>,
     bytes: usize,
     limit: usize,
-    levels: Vec<Vec<TempPath>>,
+    scratch_limit: u64,
+    levels: Vec<Vec<Run>>,
     stats: SortStats,
     parent: Option<PathBuf>,
     dir: Option<TempDir>,
 }
 
 impl Sorter {
-    pub fn new(limit: usize, parent: Option<PathBuf>) -> Self {
+    pub fn new(opts: &crate::Options) -> Self {
         Self {
             chunk: Vec::new(),
             bytes: 0,
-            limit,
+            limit: opts.memory,
+            scratch_limit: opts.max_scratch.unwrap_or(u64::MAX),
             levels: Vec::new(),
             stats: SortStats::default(),
-            parent,
+            parent: opts.temp_dir.clone(),
             dir: None,
         }
     }
 
     pub fn push(&mut self, row: Row) -> Result<()> {
+        crate::checkpoint()?;
         let size = row.bytes();
         if !self.chunk.is_empty() && self.bytes.saturating_add(size) > self.limit {
             self.flush()?;
@@ -224,18 +287,32 @@ impl Sorter {
         Ok(self.dir.as_ref().context("missing sort directory")?.path())
     }
 
-    fn run(&mut self, rows: impl Iterator<Item = Result<Row>>) -> Result<TempPath> {
+    fn run(&mut self, rows: impl Iterator<Item = Result<Row>>) -> Result<Run> {
         let mut file = NamedTempFile::new_in(self.directory()?)?;
+        let mut largest = 0;
+        let mut checked = Checked {
+            file: file.as_file_mut(),
+            hash: blake3::Hasher::new(),
+            remaining: self.scratch_limit - self.stats.bytes_written,
+        };
         {
-            let mut w = BufWriter::with_capacity(65536, file.as_file_mut());
+            let mut w = BufWriter::with_capacity(65536, &mut checked);
             for row in rows {
-                row?.write(&mut w)?;
+                crate::checkpoint()?;
+                let item = row?;
+                largest = largest.max(item.bytes());
+                item.write(&mut w)?;
             }
             w.write_all(&[255])?;
             w.flush()?;
         }
-        self.stats.bytes_written += file.as_file().metadata()?.len();
-        Ok(file.into_temp_path())
+        self.stats.bytes_written = self.scratch_limit - checked.remaining;
+        let expected = checked.hash.finalize();
+        Ok(Run {
+            path: file.into_temp_path(),
+            expected,
+            largest,
+        })
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -292,5 +369,40 @@ impl Sorter {
             }
         }
         Ok(self.stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_altered_temporary_run_never_yields_a_verdict() {
+        let mut s = Sorter::new(&crate::Options::default());
+        let row = Row {
+            id: Id {
+                db: 1,
+                key: b"name".to_vec(),
+                part: None,
+                meta: false,
+            },
+            side: 0,
+            kind: Kind::String,
+            expiry: None,
+            no_evict: false,
+            value: b"value".to_vec(),
+        };
+        let run = s.run(std::iter::once(Ok(row))).unwrap();
+        let mut contents = std::fs::read(&run.path).unwrap();
+        let end = contents.len() - 2;
+        contents[end] ^= 1;
+        std::fs::write(&run.path, contents).unwrap();
+        let mut m = Merge::open(vec![run]).unwrap();
+        assert!(
+            m.next()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("integrity")
+        );
     }
 }

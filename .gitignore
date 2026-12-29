@@ -4,3 +4,12 @@ __pycache__/
 *.rdb
 !tests/fixtures/*.rdb
 *.jsonl
+
+*.aof
+*.manifest
+!tests/fixtures/log/*.aof
+!tests/fixtures/log/*.manifest
+*.pem
+*.key
+
+!tests/fixtures/log/*.rdb

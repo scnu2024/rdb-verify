@@ -1,5 +1,5 @@
 use crate::sort::{Id, Kind, Row, SortStats, Sorter};
-use crate::{Operation, Options};
+use crate::{Options, Policy};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -47,6 +47,11 @@ fn name(bytes: &[u8], visible: bool) -> String {
 }
 
 fn part_name(kind: Kind, part: &[u8], visible: bool) -> String {
+    if kind == Kind::Bitmap
+        && let Ok(bytes) = part.try_into()
+    {
+        return format!("bit_base:{}", u64::from_be_bytes(bytes));
+    }
     if matches!(kind, Kind::List | Kind::Array)
         && let Ok(bytes) = part.try_into()
     {
@@ -61,6 +66,15 @@ fn part_name(kind: Kind, part: &[u8], visible: bool) -> String {
 }
 
 fn unit(row: &Row) -> &'static str {
+    if row.kind == Kind::ModuleAux {
+        return "module_aux";
+    }
+    if row.kind == Kind::KeyMeta {
+        return "key_metadata";
+    }
+    if row.kind == Kind::Bitmap && row.id.part.is_some() {
+        return "bitmap_block";
+    }
     if row.kind == Kind::Library {
         return "library";
     }
@@ -88,7 +102,7 @@ struct Missing {
 
 struct Audit<'a> {
     options: &'a Options,
-    op: Operation<'a>,
+    op: Policy,
     emit: &'a mut dyn FnMut(&Finding) -> Result<()>,
     summary: Summary,
     common: bool,
@@ -123,7 +137,7 @@ impl Audit<'_> {
         let event = Finding {
             code: code.to_owned(),
             severity: if change { "change" } else { "info" },
-            db: (row.kind != Kind::Library).then_some(row.id.db),
+            db: (!matches!(row.kind, Kind::Library | Kind::ModuleAux)).then_some(row.id.db),
             key: name(&row.id.key, visible && row.kind != Kind::Library),
             kind: row.kind,
             part: row
@@ -169,6 +183,11 @@ impl Audit<'_> {
             self.record(a, "type_changed", true, a.expiry, b.expiry, Some(b.kind))?;
         } else if a.value != b.value {
             let code = match (a.kind, a.id.part.is_some()) {
+                (Kind::Module, _) => "module_payload_changed".to_string(),
+                (Kind::ModuleAux, _) => "module_aux_changed".to_string(),
+                (Kind::KeyMeta, _) => "key_metadata_changed".to_string(),
+                (Kind::Bitmap, false) => "bitmap_length_changed".to_string(),
+                (Kind::Bitmap, true) => "bitmap_block_changed".to_string(),
                 (Kind::Zset, true) => "score_changed".to_string(),
                 (Kind::Stream, false) => "stream_metadata_changed".to_string(),
                 (Kind::Array, false) => "array_cursor_changed".to_string(),
@@ -214,7 +233,7 @@ impl Audit<'_> {
 
     fn absent(&mut self, row: &Row, expires: Option<u64>, derived: bool) -> Result<()> {
         let cutoff = match self.op {
-            Operation::Diff { as_of_ms, .. } => as_of_ms,
+            Policy::Diff { as_of_ms, .. } => as_of_ms,
             _ => None,
         };
         let elapsed = matches!((cutoff,expires),(Some(t),Some(e)) if e<=t);
@@ -254,14 +273,16 @@ impl Audit<'_> {
     fn pair(&mut self, a: Option<Row>, b: Option<Row>) -> Result<()> {
         let row = a.as_ref().or(b.as_ref()).expect("nonempty identity");
         let tolerance = match self.op {
-            Operation::Scan { target } => return self.scan(row, target),
-            Operation::Diff { tolerance_ms, .. } => tolerance_ms,
+            Policy::Scan { target } => return self.scan(row, target),
+            Policy::Diff { tolerance_ms, .. } => tolerance_ms,
         };
         if row.id.part.is_none() {
             self.finish_key()?;
             self.common = matches!((&a,&b),(Some(left),Some(right)) if left.kind==right.kind);
         } else if !self.common {
-            if let Some(m) = &mut self.missing {
+            if !row.id.meta
+                && let Some(m) = &mut self.missing
+            {
                 m.all_expire &= row.expiry.is_some();
                 m.max_expiry = m.max_expiry.max(row.expiry);
             }
@@ -294,7 +315,7 @@ impl Audit<'_> {
 
 pub fn compare(
     sorter: Sorter,
-    op: Operation<'_>,
+    op: Policy,
     options: &Options,
     emit: &mut dyn FnMut(&Finding) -> Result<()>,
 ) -> Result<(Summary, SortStats)> {
@@ -308,6 +329,7 @@ pub fn compare(
     };
     let mut pair: [Option<Row>; 2] = [None, None];
     let sort = sorter.finish(|row| {
+        crate::checkpoint()?;
         let previous: Option<&Id> = pair[0].as_ref().or(pair[1].as_ref()).map(|v| &v.id);
         if previous.is_some_and(|id| *id != row.id) {
             let [a, b] = std::mem::take(&mut pair);

@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.rdb binary
+
+*.aof binary
+*.manifest binary

@@ -1,11 +1,13 @@
 //! Redis wire-format decoder. Each container is flattened as it is read.
 //! Encoding and iteration order are deliberately absent from logical identity.
+mod bitmap;
+mod modules;
 mod packed;
 mod reader;
+mod redis_json;
 mod stream;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -27,26 +29,65 @@ pub struct Inventory {
     pub by_db: BTreeMap<u64, u64>,
     pub by_type: BTreeMap<&'static str, u64>,
     pub expiring_keys: u64,
+    #[serde(skip)]
+    pub(crate) earliest: Option<u64>,
     pub hash_fields: u64,
     pub expiring_fields: u64,
     pub hashes_with_expiring_fields: u64,
     pub expiring_members: u64,
     pub sets_with_expiring_members: u64,
+    pub redis_json_documents: u64,
+    pub module_types: BTreeMap<String, u64>,
+    pub module_aux_records: u64,
+    pub metadata_classes: u64,
+    pub module_comparison: &'static str,
     pub unsupported: BTreeMap<&'static str, u64>,
 }
 
 impl Inventory {
+    pub(crate) fn policy(&mut self, serialized: bool) {
+        self.module_aux_records = *self.unsupported.get("module_aux").unwrap_or(&0);
+        self.metadata_classes = *self.unsupported.get("module_key_metadata").unwrap_or(&0);
+        self.module_comparison = if serialized { "serialized" } else { "strict" };
+        if serialized {
+            for key in ["module", "module_aux", "module_key_metadata"] {
+                self.unsupported.remove(key);
+            }
+        }
+    }
     fn unknown(&mut self, what: &'static str) {
         *self.unsupported.entry(what).or_default() += 1;
     }
 }
 
-pub fn decode(path: &Path, side: u8, cap: usize, sink: &mut Sorter) -> Result<Inventory> {
-    let f = File::open(path).context("cannot open snapshot")?;
-    let mut r = Reader::new(BufReader::with_capacity(128 * 1024, f), cap);
+pub fn decode(
+    path: &Path,
+    side: u8,
+    cap: usize,
+    sink: &mut Sorter,
+) -> Result<(Inventory, crate::input::Stamp)> {
+    let (f, stamp) = crate::input::open(path)?;
+    let mut file = BufReader::with_capacity(128 * 1024, f);
+    let inv = decode_stream(&mut file, side, cap, sink, true)?;
+    stamp.check()?;
+    Ok((inv, stamp))
+}
+
+pub(crate) fn decode_stream<R: Read>(
+    input: &mut R,
+    side: u8,
+    cap: usize,
+    sink: &mut Sorter,
+    standalone: bool,
+) -> Result<Inventory> {
+    let mut r = Reader::new(input, cap);
     let mut stats =
         process(&mut r, side, cap, sink).with_context(|| format!("at byte {}", r.offset))?;
-    stats.checksum = if r.finish()? { "verified" } else { "disabled" };
+    stats.checksum = if r.finish(standalone)? {
+        "verified"
+    } else {
+        "disabled"
+    };
     Ok(stats)
 }
 
@@ -75,6 +116,7 @@ fn process<R: Read>(
     let mut templates = Templates::new();
     let mut template_bytes = 0usize;
     let mut db = 0;
+    let mut metadata = Vec::new();
     let mut expiry = None;
     let (mut idle, mut freq, mut no_evict, mut meta) = (false, false, false, false);
     loop {
@@ -127,34 +169,8 @@ fn process<R: Read>(
                 idle = true;
                 r.len()?;
             }
-            247 => {
-                r.len()?;
-                module_data(r)?;
-                stats.unknown("module_aux");
-            }
-            245 => {
-                let code = r.string()?;
-                // Function libraries are global, outside all legal database IDs.
-                // Compare the set of exact serialized programs without executing
-                // or logging them, even with name visibility enabled.
-                if code.starts_with(b"#!") {
-                    stats.function_libraries += 1;
-                    sink.push(Row {
-                        id: Id {
-                            db: u64::MAX,
-                            key: code,
-                            part: None,
-                        },
-                        side,
-                        kind: Kind::Library,
-                        expiry: None,
-                        no_evict: false,
-                        value: vec![],
-                    })?;
-                } else {
-                    stats.unknown("function_library");
-                }
-            }
+            247 => modules::aux(r, &mut stats, sink, side)?,
+            245 => library(r, &mut stats, sink, side)?,
             244 => {
                 r.len()?;
                 r.len()?;
@@ -163,11 +179,7 @@ fn process<R: Read>(
             243 => {
                 ensure!(!meta, "duplicate module key metadata");
                 meta = true;
-                for _ in 0..r.len()? {
-                    r.fixed::<4>()?;
-                    module_data(r)?;
-                }
-                stats.unknown("module_key_metadata");
+                metadata = modules::metadata(r, &mut stats)?;
             }
             242 => {
                 let tid = r.len()?;
@@ -192,67 +204,22 @@ fn process<R: Read>(
                 no_evict = true;
             }
             _ => {
-                let kind = match tag {
-                    0 => Kind::String,
-                    1 | 10 | 14 | 18 => Kind::List,
-                    2 | 11 | 20 | 34 | 35 => Kind::Set,
-                    3 | 5 | 12 | 17 => Kind::Zset,
-                    4 | 9 | 13 | 16 | 22..=25 | 30 | 32 => Kind::Hash,
-                    15 | 19 | 21 | 26 | 27 => Kind::Stream,
-                    28 => Kind::Array,
-                    7 => {
-                        stats.unknown("module");
-                        Kind::Opaque
-                    }
-                    33 => {
-                        stats.unknown("bitmap");
-                        Kind::Opaque
-                    }
-                    _ => bail!(Unsupported(format!(
+                if !matches!(tag,0..=5|7|9..=36) {
+                    bail!(Unsupported(format!(
                         "unsupported RDB type or opcode {tag} in database {db}"
-                    ))),
-                };
+                    )));
+                }
                 let key = r.string()?;
-                let mut object = Object {
+                Entry {
                     db,
-                    side,
                     key,
-                    kind,
-                    sink,
-                    count: 0,
-                    expiring: 0,
-                };
-                let value = object.load(tag, r, &templates).with_context(|| {
-                    format!("decoding {} (encoding {tag}, db {db})", kind.name())
-                })?;
-                if !matches!(kind, Kind::String | Kind::Opaque | Kind::Stream) {
-                    ensure!(object.count > 0, "empty container");
-                }
-                if kind == Kind::Hash {
-                    stats.hash_fields += object.count;
-                    stats.expiring_fields += object.expiring;
-                    stats.hashes_with_expiring_fields += u64::from(object.expiring > 0);
-                }
-                if kind == Kind::Set {
-                    stats.expiring_members += object.expiring;
-                    stats.sets_with_expiring_members += u64::from(object.expiring > 0);
-                }
-                stats.keys += 1;
-                *stats.by_type.entry(kind.name()).or_default() += 1;
-                *stats.by_db.entry(db).or_default() += 1;
-                stats.expiring_keys += u64::from(expiry.is_some());
-                object.sink.push(Row {
-                    id: Id {
-                        db,
-                        key: object.key,
-                        part: None,
-                    },
                     side,
-                    kind,
-                    value,
+                    tag,
                     expiry: expiry.take(),
                     no_evict,
-                })?;
+                    metadata: std::mem::take(&mut metadata),
+                }
+                .consume(r, &mut stats, sink, &templates)?;
                 (idle, freq, no_evict, meta) = (false, false, false, false);
             }
         }
@@ -260,26 +227,160 @@ fn process<R: Read>(
     Ok(stats)
 }
 
-fn module_data<R: Read>(r: &mut Reader<R>) -> Result<()> {
-    loop {
-        match r.len()? {
-            0 => return Ok(()),
-            1 | 2 => {
-                r.len()?;
-            }
-            3 => {
-                r.fixed::<4>()?;
-            }
-            4 => {
-                r.fixed::<8>()?;
-            }
-            5 => {
-                r.string()?;
-            }
-            _ => bail!(Unsupported("unrecognized module encoding".into())),
+fn library<R: Read>(
+    r: &mut Reader<R>,
+    stats: &mut Inventory,
+    sink: &mut Sorter,
+    side: u8,
+) -> Result<()> {
+    let code = r.string()?;
+    // Function libraries are global, outside all legal database IDs.
+    // Compare the set of exact serialized programs without executing
+    // or logging them, even with name visibility enabled.
+    if code.starts_with(b"#!") {
+        stats.function_libraries += 1;
+        sink.push(Row {
+            id: Id {
+                db: u64::MAX,
+                meta: false,
+                key: code,
+                part: None,
+            },
+            side,
+            kind: Kind::Library,
+            expiry: None,
+            no_evict: false,
+            value: vec![],
+        })?;
+    } else {
+        stats.unknown("function_library");
+    }
+
+    Ok(())
+}
+
+struct Entry {
+    db: u64,
+    key: Vec<u8>,
+    side: u8,
+    tag: u8,
+    expiry: Option<u64>,
+    no_evict: bool,
+    metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Entry {
+    fn consume<R: Read>(
+        self,
+        r: &mut Reader<R>,
+        stats: &mut Inventory,
+        sink: &mut Sorter,
+        templates: &Templates,
+    ) -> Result<()> {
+        let Self {
+            db,
+            key,
+            side,
+            tag,
+            expiry,
+            no_evict,
+            metadata,
+        } = self;
+        let kind = match tag {
+            0 => Kind::String,
+            1 | 10 | 14 | 18 => Kind::List,
+            2 | 11 | 20 | 34 | 35 => Kind::Set,
+            3 | 5 | 12 | 17 => Kind::Zset,
+            4 | 9 | 13 | 16 | 22..=25 | 30 | 32 => Kind::Hash,
+            15 | 19 | 21 | 26 | 27 => Kind::Stream,
+            28 => Kind::Array,
+            7 => Kind::Module,
+            29 if stats.rdb_version == 14 => Kind::Gcra,
+            29 | 31 if stats.rdb_version >= 15 => Kind::Hash,
+            33 if stats.rdb_version == 15 => Kind::Gcra,
+            33 if stats.rdb_version >= 16 => Kind::Bitmap,
+            36 if stats.rdb_version == 17 => Kind::Gcra,
+            _ => bail!(Unsupported(format!(
+                "unsupported RDB type or opcode {tag} in database {db}"
+            ))),
+        };
+
+        let mut object = Object {
+            db,
+            side,
+            key,
+            kind,
+            sink,
+            count: 0,
+            expiring: 0,
+            earliest: expiry,
+        };
+        for (name, data) in metadata {
+            object.sink.push(Row {
+                id: Id {
+                    db,
+                    key: object.key.clone(),
+                    part: Some(name),
+                    meta: true,
+                },
+                side,
+                kind: Kind::KeyMeta,
+                value: data,
+                expiry: None,
+                no_evict: false,
+            })?;
         }
+        let value = if kind == Kind::Module {
+            modules::value(r, stats)?
+        } else if kind == Kind::Gcra {
+            r.len()?.to_le_bytes().to_vec()
+        } else {
+            object
+                .load(tag, r, templates)
+                .with_context(|| format!("decoding {} (encoding {tag}, db {db})", kind.name()))?
+        };
+        if !matches!(
+            kind,
+            Kind::String | Kind::Module | Kind::Stream | Kind::Bitmap | Kind::Gcra
+        ) {
+            ensure!(object.count > 0, "empty container");
+        }
+        if kind == Kind::Hash {
+            stats.hash_fields += object.count;
+            stats.expiring_fields += object.expiring;
+            stats.hashes_with_expiring_fields += u64::from(object.expiring > 0);
+        }
+        if kind == Kind::Set {
+            stats.expiring_members += object.expiring;
+            stats.sets_with_expiring_members += u64::from(object.expiring > 0);
+        }
+        if let Some(t) = object.earliest {
+            stats.earliest = Some(stats.earliest.map_or(t, |old| old.min(t)));
+        }
+        stats.keys += 1;
+        *stats.by_type.entry(kind.name()).or_default() += 1;
+        *stats.by_db.entry(db).or_default() += 1;
+        stats.expiring_keys += u64::from(expiry.is_some());
+        object.sink.push(Row {
+            id: Id {
+                db,
+                key: object.key,
+                meta: false,
+                part: None,
+            },
+            side,
+            kind,
+            value,
+            expiry,
+            no_evict,
+        })?;
+
+        Ok(())
     }
 }
+
+mod dump;
+pub(crate) use dump::{DumpReader, validate_dump};
 
 struct Object<'a> {
     db: u64,
@@ -289,6 +390,7 @@ struct Object<'a> {
     sink: &'a mut Sorter,
     count: u64,
     expiring: u64,
+    earliest: Option<u64>,
 }
 
 impl Object<'_> {
@@ -296,12 +398,14 @@ impl Object<'_> {
         if let Some(ms) = expiry {
             ensure!(ms > 0 && ms < (1 << 48), "invalid subkey expiration");
             self.expiring += 1;
+            self.earliest = Some(self.earliest.map_or(ms, |old| old.min(ms)));
         }
         self.count += 1;
         self.sink.push(Row {
             id: Id {
                 db: self.db,
                 key: self.key.clone(),
+                meta: false,
                 part: Some(part),
             },
             side: self.side,
@@ -353,10 +457,6 @@ impl Object<'_> {
                         _ => unreachable!(),
                     }
                 }
-            }
-            7 => {
-                r.len()?;
-                module_data(r)?;
             }
             9 => packed::zipmap(&r.string()?, |k, v| self.add(k, v, None))?,
             11 => packed::intset(&r.string()?, |k| self.add(k, vec![], None))?,
@@ -428,10 +528,47 @@ impl Object<'_> {
                     self.add(f.clone(), r.string()?, None)?;
                 }
             }
-            33 => {
-                r.len()?;
-                r.string()?;
+            29 | 31 => {
+                // Self-contained hash templates are used by DUMP, whereas
+                // full snapshots refer to an earlier template definition.
+                let mut names = Vec::new();
+                let mut used = 0usize;
+                let mut remember = |name: Vec<u8>, limit: usize| -> Result<()> {
+                    used = used.saturating_add(name.len() + size_of::<Vec<u8>>());
+                    ensure!(used <= limit, "template fields exceed blob limit");
+                    names.push(name);
+                    Ok(())
+                };
+                match r.len()? {
+                    0 => {
+                        let bytes = r.string()?;
+                        let mut p = Pack::new(&bytes, false)?;
+                        while let Some(f) = p.next()? {
+                            remember(f, r.limit())?;
+                        }
+                    }
+                    1 => {
+                        for _ in 0..r.len()? {
+                            remember(r.string()?, r.limit())?;
+                        }
+                    }
+                    _ => bail!("bad self-contained template format"),
+                }
+                if tag == 29 {
+                    let bytes = r.string()?;
+                    let mut p = Pack::new(&bytes, false)?;
+                    p.int()?;
+                    for name in names {
+                        self.add(name, p.required()?, None)?;
+                    }
+                    p.end()?;
+                } else {
+                    for name in names {
+                        self.add(name, r.string()?, None)?;
+                    }
+                }
             }
+            33 => return bitmap::read(self, r.len()?, &r.string()?),
             _ => unreachable!(),
         }
         Ok(Vec::new())

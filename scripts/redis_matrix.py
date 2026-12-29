@@ -66,14 +66,14 @@ class Client:
 
 
 @contextmanager
-def isolated(server, work):
+def isolated(server, work, extra=()):
     db = work / "db"
     db.mkdir()
     proc = subprocess.Popen([
         str(server.resolve()), "--port", "0", "--unixsocket", "lab.sock",
         "--unixsocketperm", "600", "--dir", str(db), "--dbfilename", "lab.rdb",
         "--appendonly", "no", "--save", "", "--daemonize", "no",
-        "--logfile", "redis.log", "--rdbchecksum", "yes"
+        "--logfile", "redis.log", "--rdbchecksum", "yes", *extra
     ], cwd=db, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

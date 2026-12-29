@@ -10,6 +10,14 @@
   TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1}
 8.6.10 RDB 13 hashtable hashtable hashtable skiplist
   TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.8.6 RDB 14 listpack intset listpack listpack
+  TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.8.6 RDB 14 hashtable hashtable hashtable skiplist
+  TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.10.5 RDB 15 listpack intset listpack listpack
+  TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.10.5 RDB 15 hashtable hashtable hashtable skiplist
+  TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1}
 8.12.2 RDB 17 listpack intset listpack listpack
   TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1, 'member_ttl_removed': 1, 'member_ttl_earlier': 1}
 8.12.2 RDB 17 hashtable hashtable hashtable btree

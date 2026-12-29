@@ -35,6 +35,26 @@ jobs:
       - run: cargo +stable build --release --locked
       - name: Check the release binary on different physical encodings
         run: ./target/release/rdb-verify${{ matrix.suffix }} diff tests/fixtures/field-ttl.rdb tests/fixtures/field-ttl-expanded.rdb
+      - name: Validate AOF and module policies in the release binary
+        run: |
+          ./target/release/rdb-verify${{ matrix.suffix }} aof tests/fixtures/log/appendonly.aof.manifest
+          ./target/release/rdb-verify${{ matrix.suffix }} diff tests/fixtures/extensions.rdb tests/fixtures/extensions-plain.rdb --modules serialized
+      - name: Exercise live Redis, AOF, mTLS and interruption handling
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          archive="$work/redis.tar.gz"
+          curl --proto '=https' -fsSL --retry 3 --max-time 90 https://download.redis.io/releases/redis-7.4.12.tar.gz -o "$archive"
+          printf '%s  %s\n' 56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924 "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$work"
+          make -C "$work/redis-7.4.12" -j2 MALLOC=libc OPTIMIZATION=-O1 BUILD_TLS=yes redis-server
+          server="$work/redis-7.4.12/src/redis-server"
+          python3 scripts/redis_matrix.py target/release/rdb-verify "$server"
+          python3 scripts/integration.py target/release/rdb-verify "$server"
+          python3 scripts/replication.py target/release/rdb-verify "$server"
+          python3 scripts/interruption.py target/release/rdb-verify
       - name: Package tested binary
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -45,5 +65,7 @@ jobs:
             LICENSE
             README.md
             README.zh-CN.md
+            docs/
+            tests/fixtures/
           if-no-files-found: error
           retention-days: 14

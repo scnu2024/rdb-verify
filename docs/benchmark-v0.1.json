@@ -1,0 +1,69 @@
+{
+  "system": "Darwin",
+  "arch": "arm64",
+  "strings_per_snapshot": 250000,
+  "fields_in_one_hash": 250000,
+  "file_sizes": [
+    11305686,
+    11305677
+  ],
+  "verified_counts": {
+    "key_added": 1,
+    "key_missing": 1,
+    "key_value_changed": 1,
+    "key_ttl_earlier": 1,
+    "field_ttl_removed": 1,
+    "field_ttl_later": 1,
+    "field_value_changed": 1
+  },
+  "measurements": [
+    {
+      "budget_mib": 8,
+      "median_seconds": 0.6267,
+      "median_peak_rss_mib": 14.27,
+      "sort": {
+        "initial_runs": 15,
+        "intermediate_runs": 1,
+        "bytes_written": 116411944
+      },
+      "samples_seconds_mib": [
+        [
+          0.6215,
+          14.27
+        ],
+        [
+          0.6267,
+          14.27
+        ],
+        [
+          0.6714,
+          14.38
+        ]
+      ]
+    },
+    {
+      "budget_mib": 32,
+      "median_seconds": 0.4825,
+      "median_peak_rss_mib": 42.19,
+      "sort": {
+        "initial_runs": 4,
+        "intermediate_runs": 0,
+        "bytes_written": 64611209
+      },
+      "samples_seconds_mib": [
+        [
+          0.4759,
+          42.2
+        ],
+        [
+          0.4825,
+          42.19
+        ],
+        [
+          0.4855,
+          42.19
+        ]
+      ]
+    }
+  ]
+}
