@@ -1,0 +1,22 @@
+[package]
+name = "rdb-verify"
+version = "0.1.0"
+edition = "2024"
+description = "Offline Redis snapshot comparison and expiration preflight, including hash field deadlines"
+license = "MIT"
+repository = "https://github.com/scnu2024/rdb-verify"
+categories = ["command-line-utilities", "database"]
+keywords = ["redis", "rdb", "migration", "ttl", "diff"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+crc = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

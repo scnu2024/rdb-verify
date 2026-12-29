@@ -1,0 +1,17 @@
+6.2.24 RDB 9 ziplist intset hashtable ziplist
+6.2.24 RDB 9 hashtable hashtable hashtable skiplist
+7.2.17 RDB 11 listpack intset listpack listpack
+7.2.17 RDB 11 hashtable hashtable hashtable skiplist
+7.4.12 RDB 12 listpack intset listpack listpack
+  TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1}
+7.4.12 RDB 12 hashtable hashtable hashtable skiplist
+  TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.6.10 RDB 13 listpack intset listpack listpack
+  TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.6.10 RDB 13 hashtable hashtable hashtable skiplist
+  TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1}
+8.12.2 RDB 17 listpack intset listpack listpack
+  TTL compact {'field_ttl_removed': 1, 'field_ttl_later': 1, 'member_ttl_removed': 1, 'member_ttl_earlier': 1}
+8.12.2 RDB 17 hashtable hashtable hashtable btree
+  TTL expanded {'field_ttl_removed': 1, 'field_ttl_later': 1, 'member_ttl_removed': 1, 'member_ttl_earlier': 1}
+All Redis matrix checks passed.
